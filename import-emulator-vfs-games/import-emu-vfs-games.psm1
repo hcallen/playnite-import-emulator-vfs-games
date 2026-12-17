@@ -5,7 +5,7 @@ function GetMainMenuItems() {
     
 
     $section = "@Import Emulator VFS Games"
-    $supportedEmulators = @('RPCS3', 'Vita3k')
+    $supportedEmulators = @('RPCS3', 'Vita3k', 'Cemu')
 
     $menuItems = @()
 
@@ -47,3 +47,8 @@ function Import-Vita3kVFSGames() {
     param($scriptMainMenuItemActionArgs)
     Import-VFSGames "Vita3k"
 }
+
+function Import-CemuVFSGames() {
+    param($scriptMainMenuItemActionArgs)
+    Import-VFSGames "Cemu"
+}

@@ -13,9 +13,16 @@ function Get-ConfigContent() {
     $configPath = switch ($Emulator.BuiltInConfigId) {
         "rpcs3" { [IO.Path]::Combine($Emulator.InstallDir, 'config', 'vfs.yml') }
         "vita3k" { [IO.Path]::Combine($Emulator.InstallDir, 'config.yml') }
+        "cemu" { [IO.Path]::Combine((Get-CemuUserDataPath $Emulator), 'settings.xml') }
     }
-    
+
     $__logger.Trace("Get-ConfigContent - configPath=$($configPath)")
+
+    # Cemu only writes settings.xml after its first run; fall back to its default mlc01 location.
+    if (($Emulator.BuiltInConfigId -eq "cemu") -and (-not (Test-Path -LiteralPath $configPath -PathType Leaf))) {
+        $__logger.Warn("Cemu settings file not found: $($configPath). Using default mlc01 path.")
+        return ""
+    }
 
     $configContent = (Get-Content -Path $configPath | Out-String)
     $__logger.Trace("Get-ConfigContent - configContent=$($configContent)")
@@ -27,7 +34,7 @@ function Get-ConfigContent() {
 function Get-GameInstallationSearchPath() {
     param (
         [Parameter(Mandatory, Position = 0)][System.Object]$Emulator,
-        [Parameter(Mandatory, Position = 1)][string]$Content
+        [Parameter(Mandatory, Position = 1)][AllowEmptyString()][string]$Content
     )
 
     if ($Emulator -is [String]) {
@@ -58,6 +65,31 @@ function Get-GameInstallationSearchPath() {
             $pathMatch = $matches["pathMatch"].Trim()
             [IO.Path]::Combine($pathMatch, 'ux0', 'app')
         }
+        "cemu" {
+            $mlcPath = $null
+            if ($Content) {
+                try {
+                    $mlcPath = ([xml]$Content).content.mlc_path
+                }
+                catch {
+                    $__logger.Warn("Unable to parse Cemu settings.xml: $($_.Exception.Message)")
+                }
+            }
+
+            if ([string]::IsNullOrWhiteSpace($mlcPath)) {
+                $mlcPath = [IO.Path]::Combine((Get-CemuUserDataPath $Emulator), 'mlc01')
+            }
+            else {
+                $mlcPath = $mlcPath.Trim()
+                if (-not [IO.Path]::IsPathRooted($mlcPath)) {
+                    $mlcPath = [IO.Path]::GetFullPath([IO.Path]::Combine($Emulator.InstallDir, $mlcPath))
+                }
+            }
+
+            # Installed base games live in mlc01/usr/title/00050000/<title id low>.
+            # Updates (0005000E) and DLC (0005000C) are skipped; Cemu applies them automatically.
+            [IO.Path]::Combine($mlcPath, 'usr', 'title', '00050000')
+        }
     }
 
     If (-not (Test-Path $searchPath)) {
@@ -83,6 +115,7 @@ function Get-GameInstallationPaths {
     $dataDirs = switch ($Emulator.BuiltInConfigId) {
         "rpcs3" { (Get-Childitem -Path $($Path) | Where-Object { ($_.PSIsContainer -eq $true) -and ($_.Name.StartsWith("NP")) } ) }
         "vita3k" { (Get-Childitem -Path $($Path) | Where-Object { ($_.PSIsContainer -eq $true) -and ($_.Name.StartsWith("PCS")) } ) }
+        "cemu" { (Get-Childitem -LiteralPath $($Path) | Where-Object { ($_.PSIsContainer -eq $true) -and ($_.Name -match '^[0-9A-Fa-f]{8}$') } ) }
     }
 
     $dataDirs = ($dataDirs | ForEach-Object { $_.FullName })
@@ -121,6 +154,14 @@ function Get-MetaDataFilePath {
                 $null
             }
         }
+        "cemu" {
+            If (Test-Path -LiteralPath ([IO.Path]::Combine($Path, 'meta', 'meta.xml') )) {
+                [IO.Path]::Combine($Path, 'meta', 'meta.xml')
+            }
+            else {
+                $null
+            }
+        }
     }
 
     $__logger.Trace("Get-MetaDataFilePath - filePath=$($filePath)")
@@ -142,11 +183,10 @@ function ConvertTo-MetaDataTable() {
         Return
     }
 
-    $data = [System.IO.File]::ReadAllBytes($Path)
-    
     $metaDataTable = switch ($Emulator.BuiltInConfigId) {
-        "rpcs3" { $(ConvertTo-ParamTable $data) }
-        "vita3k" { $(ConvertTo-ParamTable $data) }
+        "rpcs3" { $(ConvertTo-ParamTable ([System.IO.File]::ReadAllBytes($Path))) }
+        "vita3k" { $(ConvertTo-ParamTable ([System.IO.File]::ReadAllBytes($Path))) }
+        "cemu" { $(ConvertTo-CemuMetaTable $Path) }
     }
     return $metaDataTable
 }
@@ -163,6 +203,7 @@ function Get-Platform() {
     $platformName = switch ($Emulator.BuiltInConfigId) {
         "rpcs3" { "Sony Playstation 3" }
         "vita3k" { "Sony Playstation Vita" }
+        "cemu" { "Nintendo Wii U" }
     }
     $platform = $PlayniteApi.Database.Platforms | Where-Object { $_.Name -eq $platformName }
     $__logger.Trace("Get-Platform - platform=$($platform)")
@@ -219,6 +260,10 @@ function Get-IsGameValid {
     $isValid = switch ($Emulator.BuiltInConfigId) {
         "rpcs3" { ($NewGame.GameId.StartsWith("NP")) -and ($GameMetadata.CATEGORY -eq 'HG') }
         "vita3k" { $NewGame.GameId.StartsWith("PCS") }
+        "cemu" {
+            ($NewGame.GameId -match '^00050000[0-9A-F]{8}$') -and
+            (Test-Path -LiteralPath ([IO.Path]::Combine($NewGame.InstallDirectory, 'code')) -PathType Container)
+        }
     }
 
     $__logger.Trace("Get-IsGameValid - isValid=$($isValid)")
@@ -256,11 +301,29 @@ function Get-GameRegionId {
                 'G' { 'Japan' }
                 'H' { 'Asia' }
                 Default { $null }
-            } 
+            }
+        }
+        "cemu" {
+            # meta.xml <region> is a bitmask: 0x01 JPN, 0x02 USA, 0x04 EUR, 0x08 AUS, 0x10 CHN, 0x20 KOR, 0x40 TWN
+            $region = $GameMetadata.REGION
+            if ($null -eq $region) { $null }
+            elseif (($region -band 0x07) -eq 0x07) { 'World' }
+            elseif ($region -band 0x02) { 'USA' }
+            elseif ($region -band 0x04) { 'Europe' }
+            elseif ($region -band 0x01) { 'Japan' }
+            elseif ($region -band 0x08) { 'Australia' }
+            elseif ($region -band 0x10) { 'China' }
+            elseif ($region -band 0x20) { 'Korea' }
+            elseif ($region -band 0x40) { 'Asia' }
+            else { $null }
         }
     }
 
     $__logger.Trace("Get-GameRegionId - regionName=$($regionName)")
+
+    if (-not $regionName) {
+        return $null
+    }
 
     $regionId = ($PlayniteApi.Database.Regions | Where-Object { $_.Name -eq $regionName } | Select-Object -First 1).Id
     if (-not $regionId) {
@@ -292,10 +355,12 @@ function Add-VFSGameToLibrary() {
     $newGame.GameId = switch ($Emulator.BuiltInConfigId) {
         "rpcs3" { $gameMetaData.TITLE_ID }
         "vita3k" { $gameMetaData.TITLE_ID }
+        "cemu" { $gameMetaData.TITLE_ID }
     }
     $newGame.Name = switch ($Emulator.BuiltInConfigId) {
         "rpcs3" { $gameMetaData.TITLE }
         "vita3k" { $gameMetaData.TITLE }
+        "cemu" { $gameMetaData.TITLE }
     }
     $newGame.Name = ($newGame.Name -creplace '\P{IsBasicLatin}').replace("`n", " ")
     $newGame.PlatformIds = $Platform.Id
@@ -310,6 +375,8 @@ function Add-VFSGameToLibrary() {
     $newAction.Arguments = switch ($Emulator.BuiltInConfigId) {
         "rpcs3" { " --no-gui `"%RPCS3_GAMEID%:$($newGame.GameId)`"" }
         "vita3k" { " -r $($newGame.GameId)" }
+        # --title-id requires Cemu 2.0-44 or newer; -f matches Playnite's default Cemu profile (fullscreen).
+        "cemu" { " -f --title-id $($newGame.GameId)" }
     }
     $newAction.EmulatorId = $Emulator.Id
     $newAction.EmulatorProfileId = ($Emulator.AllProfiles | Select-Object -First 1).Id
@@ -386,4 +453,88 @@ function ConvertTo-ParamTable {
     $__logger.Trace("ConvertTo-ParamTable - paramHash=@($($($paramHash.GetEnumerator() | ForEach-Object {"{0}={1}" -f $_.Name,($_.Value)}) -join ","))".replace("`n", ""))
 
     return  $paramHash
+}
+<#
+Get Cemu's user data directory (where settings.xml and the default mlc01 live).
+Mirrors Cemu's own lookup order on Windows:
+  1. <Cemu dir>\portable\    (portable mode)
+  2. <Cemu dir>\             (if settings.xml exists there; pre-2.0-89 installs)
+  3. %APPDATA%\Cemu\
+#>
+function Get-CemuUserDataPath {
+    param (
+        [Parameter(Mandatory, Position = 0)][System.Object]$Emulator
+    )
+
+    $portablePath = [IO.Path]::Combine($Emulator.InstallDir, 'portable')
+    $legacySettingsPath = [IO.Path]::Combine($Emulator.InstallDir, 'settings.xml')
+
+    if (Test-Path -LiteralPath $portablePath -PathType Container) {
+        $userDataPath = $portablePath
+    }
+    elseif (Test-Path -LiteralPath $legacySettingsPath -PathType Leaf) {
+        $userDataPath = $Emulator.InstallDir
+    }
+    else {
+        $userDataPath = [IO.Path]::Combine([Environment]::GetFolderPath('ApplicationData'), 'Cemu')
+    }
+
+    $__logger.Trace("Get-CemuUserDataPath - userDataPath=$($userDataPath)")
+    return $userDataPath
+}
+
+<#
+Parse a Wii U title's meta/meta.xml into a hashtable with TITLE_ID, TITLE, REGION and PRODUCT_CODE.
+#>
+function ConvertTo-CemuMetaTable {
+    param (
+        [Parameter(Mandatory, Position = 0)][string]$Path
+    )
+
+    $xml = New-Object System.Xml.XmlDocument
+    try {
+        $xml.Load($Path)
+    }
+    catch {
+        $__logger.Warn("Unable to parse $($Path): $($_.Exception.Message)")
+        return $null
+    }
+
+    $root = $xml.DocumentElement
+
+    function Get-NodeText([string]$Name) {
+        $node = $root.SelectSingleNode($Name)
+        if ($node) { return $node.InnerText.Trim() }
+        return $null
+    }
+
+    # Prefer the English long name, then the English short name, then any other non-empty long name.
+    $title = $null
+    $candidates = @(Get-NodeText 'longname_en'; Get-NodeText 'shortname_en')
+    $candidates += @($root.SelectNodes("*[starts-with(local-name(), 'longname_')]") | ForEach-Object { $_.InnerText.Trim() })
+    $title = $candidates | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -First 1
+    if ($title) {
+        # Long names often contain line breaks, e.g. "Super Mario 3D World`n+ Bowser's Fury"
+        $title = ($title -replace '\s+', ' ').Trim()
+    }
+
+    $region = $null
+    $regionText = Get-NodeText 'region'
+    if ($regionText) {
+        try { $region = [Convert]::ToUInt32($regionText, 16) } catch { $region = $null }
+    }
+
+    $titleId = Get-NodeText 'title_id'
+    if ($titleId) { $titleId = $titleId.ToUpperInvariant() }
+
+    $metaTable = @{
+        TITLE_ID     = $titleId
+        TITLE        = $title
+        REGION       = $region
+        PRODUCT_CODE = (Get-NodeText 'product_code')
+    }
+
+    $__logger.Trace("ConvertTo-CemuMetaTable - metaTable=@($($($metaTable.GetEnumerator() | ForEach-Object {"{0}={1}" -f $_.Name,($_.Value)}) -join ","))")
+
+    return $metaTable
 }
