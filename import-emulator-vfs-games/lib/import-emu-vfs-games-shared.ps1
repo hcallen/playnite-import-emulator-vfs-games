@@ -205,7 +205,19 @@ function Get-Platform() {
         "vita3k" { "Sony Playstation Vita" }
         "cemu" { "Nintendo Wii U" }
     }
-    $platform = $PlayniteApi.Database.Platforms | Where-Object { $_.Name -eq $platformName }
+    $platformSpecId = switch ($Emulator.BuiltInConfigId) {
+        "rpcs3" { "sony_playstation3" }
+        "vita3k" { "sony_vita" }
+        "cemu" { "nintendo_wiiu" }
+    }
+    # Match on Playnite's built-in platform ID first so a renamed platform is still found.
+    $platform = $PlayniteApi.Database.Platforms | Where-Object { $_.SpecificationId -eq $platformSpecId } | Select-Object -First 1
+    if (-not $platform) {
+        $platform = $PlayniteApi.Database.Platforms | Where-Object { $_.Name -eq $platformName } | Select-Object -First 1
+    }
+    if (-not $platform) {
+        $__logger.Warn("Platform not found: $($platformName). Games will be imported without a platform.")
+    }
     $__logger.Trace("Get-Platform - platform=$($platform)")
     return $platform
 }
@@ -362,7 +374,9 @@ function Add-VFSGameToLibrary() {
         "vita3k" { $gameMetaData.TITLE }
         "cemu" { $gameMetaData.TITLE }
     }
-    $newGame.Name = ($newGame.Name -creplace '\P{IsBasicLatin}').replace("`n", " ")
+    # Strip trademark symbols and control characters, and fold line breaks into spaces.
+    # Accented and non-Latin characters are kept (previously "Pokemon" with an accented e lost the e).
+    $newGame.Name = ((($newGame.Name -replace '\s+', ' ') -replace '[\u2122\u00AE\u00A9\p{Cc}]', '') -replace ' {2,}', ' ').Trim()
     $newGame.PlatformIds = $Platform.Id
     $newGame.IsInstalled = $true
     $newGame.RegionIds = Get-GameRegionId $Emulator $gameMetaData
