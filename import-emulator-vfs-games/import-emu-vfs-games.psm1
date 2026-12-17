@@ -1,49 +1,59 @@
-function GetMainMenuItems() {
-    param($getMainMenuItemsArgs)
-
-    Import-Module "$($CurrentExtensionInstallPath)/lib/import-emu-vfs-games-shared.ps1"
-    
-
-    $section = "@Import Emulator VFS Games"
-    $supportedEmulators = @('RPCS3', 'Vita3k')
-
-    $menuItems = @()
-
-    foreach ($emu in $supportedEmulators) {
-        $menuItem = New-Object Playnite.SDK.Plugins.ScriptMainMenuItem
-        $menuItem.Description = $emu
-        $menuItem.MenuSection = $section
-        $menuItem.FunctionName = "Import-$($emu)VFSGames"
-        $menuItems += $menuItem
-    }
-
-    return $menuItems
+# Playnite imports this module with Import-Module, so $PSScriptRoot is available here.
+# ($CurrentExtensionInstallPath is only set after the import finishes.)
+# Playnite discards errors raised while importing a module, so log them here.
+try {
+    . ([IO.Path]::Combine($PSScriptRoot, 'lib', 'import-emu-vfs-games-shared.ps1'))
+    . ([IO.Path]::Combine($PSScriptRoot, 'lib', 'emulator-definitions.ps1'))
+    $__logger.Trace("Loaded from $($PSScriptRoot); emulators: $(@($script:EmulatorDefinitions.Keys) -join ', ')")
+}
+catch {
+    $__logger.Error("Failed to load from '$($PSScriptRoot)': $($_.Exception.Message)$([Environment]::NewLine)$($_.InvocationInfo.PositionMessage)")
+    throw
 }
 
-function Import-VFSGames() {
-    param (
-        [string]$EmulatorName
-    )
+<#
+Entry points called by Playnite.
 
-    $emulator = Get-Emulator -EmulatorName $EmulatorName
-    $platform = Get-Platform -Emulator $emulator
+Playnite runs exported functions outside the module's session state, so module-level variables and
+private functions aren't visible to them directly. Each entry point therefore runs its body inside
+the module with `& $MyInvocation.MyCommand.Module { ... }`.
 
-    $gameInstallationSearchPath = Get-GameInstallationSearchPath -Emulator $emulator -Content (Get-ConfigContent -Emulator $emulator)
-    $gameInstallationPaths = (Get-GameInstallationPaths -Emulator $emulator -Path $gameInstallationSearchPath)
-    $__logger.Info("Found $(($gameInstallationPaths | Measure-Object).Count) game installations")
+Playnite calls menu actions by function name, so each emulator needs its own Import-*VFSGames function.
+#>
 
-    $gamesAdded = ($gameInstallationPaths | ForEach-Object { (Add-VFSGameToLibrary $emulator $platform $_) }) | Where-Object {$_ -eq $true}
-    $__logger.Info("Added $(($gamesAdded | Measure-Object).Count) game(s)")
-
+function GetMainMenuItems() {
+    param($getMainMenuItemsArgs)
+    & $MyInvocation.MyCommand.Module { Get-ImportMenuItems }
 }
 
 function Import-RPCS3VFSGames() {
     param($scriptMainMenuItemActionArgs)
-    Import-VFSGames "RPCS3"
-
+    & $MyInvocation.MyCommand.Module { Import-VFSGames 'rpcs3' }
 }
 
 function Import-Vita3kVFSGames() {
     param($scriptMainMenuItemActionArgs)
-    Import-VFSGames "Vita3k"
+    & $MyInvocation.MyCommand.Module { Import-VFSGames 'vita3k' }
 }
+
+function Import-CemuVFSGames() {
+    param($scriptMainMenuItemActionArgs)
+    & $MyInvocation.MyCommand.Module { Import-VFSGames 'cemu' }
+}
+
+function Get-ImportMenuItems {
+    if (-not $script:EmulatorDefinitions) {
+        $__logger.Error("GetMainMenuItems: emulator definitions are not loaded")
+        return
+    }
+
+    foreach ($definition in $script:EmulatorDefinitions.Values) {
+        $menuItem = New-Object Playnite.SDK.Plugins.ScriptMainMenuItem
+        $menuItem.Description = $definition.DisplayName
+        $menuItem.MenuSection = "@Import Emulator VFS Games"
+        $menuItem.FunctionName = "Import-$($definition.DisplayName)VFSGames"
+        $menuItem
+    }
+}
+
+Export-ModuleMember -Function GetMainMenuItems, Import-RPCS3VFSGames, Import-Vita3kVFSGames, Import-CemuVFSGames
