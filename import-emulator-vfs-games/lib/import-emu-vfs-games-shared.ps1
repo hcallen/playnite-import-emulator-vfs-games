@@ -17,7 +17,7 @@ $script:RegionSpecIds = @{
 }
 
 <#
-Import all games installed to an emulator's virtual file system.
+Import one emulator's games (a menu item). Failures are shown in an error dialog.
 #>
 function Import-VFSGames {
     param (
@@ -25,61 +25,12 @@ function Import-VFSGames {
     )
 
     $definition = $script:EmulatorDefinitions[$EmulatorId]
-
     try {
-        $emulator = Get-Emulator $EmulatorId $definition.DisplayName
-        $platform = Get-Platform $definition
-
-        $searchPath = & $definition.GetSearchPath $emulator
-        $__logger.Trace("Import-VFSGames - searchPath=$($searchPath)")
-        if (-not (Test-Path -LiteralPath $searchPath -PathType Container)) {
-            throw "Invalid search path: $searchPath"
+        $emulator = Find-Emulator $EmulatorId
+        if (-not $emulator) {
+            throw "Unable to locate $($definition.DisplayName). Add it to Playnite's emulator configuration first."
         }
-
-        $gameDirs = @(Get-ChildItem -LiteralPath $searchPath -Directory | Where-Object { $_.Name -cmatch $definition.GameDirPattern })
-        $__logger.Info("Found $($gameDirs.Count) game installations")
-
-        $existingGames = Get-ExistingGameIndex
-        $addedCount = 0
-
-        foreach ($gameDir in $gameDirs) {
-            # One unreadable game shouldn't stop the rest from importing.
-            try {
-                $gameInfo = & $definition.GetGameInfo $gameDir.FullName
-                if ((-not $gameInfo) -or (-not $gameInfo.IsValid)) {
-                    $label = $gameDir.FullName
-                    if ($gameInfo -and $gameInfo.Name) {
-                        $label = "$($gameInfo.Name) [$($gameDir.FullName)]"
-                    }
-                    $__logger.Info("Skipped game: $($label) (not a valid game installation)")
-                    continue
-                }
-
-                $gameName = Format-GameName $gameInfo.Name
-                if (-not $gameName) {
-                    $gameName = $gameInfo.GameId
-                }
-
-                if (Test-IsDuplicateGame $existingGames $gameInfo.GameId) {
-                    $__logger.Info("Skipped game: $($gameName) (already in library)")
-                    continue
-                }
-
-                $game = New-EmulatedGame -Emulator $emulator -Platform $platform -GameId $gameInfo.GameId -Name $gameName `
-                    -RegionName $gameInfo.RegionName -InstallDirectory $gameDir.FullName `
-                    -Arguments (& $definition.GetArguments $gameInfo.GameId)
-
-                $PlayniteApi.Database.Games.Add($game)
-                [void]$existingGames.GameIds.Add($game.GameId)
-                $addedCount++
-                $__logger.Info("Added game: $($gameName)")
-            }
-            catch {
-                $__logger.Warn("Skipped game: $($gameDir.FullName) ($($_.Exception.Message))")
-            }
-        }
-
-        $__logger.Info("Added $($addedCount) game(s)")
+        [void](Invoke-VFSImport $definition $emulator)
     }
     catch {
         $__logger.Error("Importing $($definition.DisplayName) games failed: $($_.Exception.Message)")
@@ -88,20 +39,116 @@ function Import-VFSGames {
 }
 
 <#
-Get the first emulator configured in Playnite with the given built-in emulator ID.
+Import games for every supported emulator that is set up in Playnite, then show one summary.
+Emulators that aren't set up are listed but not treated as errors.
 #>
-function Get-Emulator {
+function Invoke-ImportAll {
+    $lines = @()
+    $totalAdded = 0
+
+    foreach ($definition in $script:EmulatorDefinitions.Values) {
+        $emulator = Find-Emulator $definition.EmulatorId
+        if (-not $emulator) {
+            $lines += "$($definition.DisplayName): not set up in Playnite"
+            continue
+        }
+
+        try {
+            $added = Invoke-VFSImport $definition $emulator
+            $totalAdded += $added
+            $lines += "$($definition.DisplayName): $($added) added"
+        }
+        catch {
+            $__logger.Error("Importing $($definition.DisplayName) games failed: $($_.Exception.Message)")
+            $lines += "$($definition.DisplayName): failed - $($_.Exception.Message)"
+        }
+    }
+
+    $__logger.Info("Import all: added $($totalAdded) game(s)")
+    $PlayniteApi.Dialogs.ShowMessage("Added $($totalAdded) game(s).`n`n$($lines -join "`n")", "Import Emulator VFS Games")
+}
+
+<#
+Import all games installed to an emulator's virtual file system. Returns the number of games added;
+throws if the emulator's games folder can't be found.
+#>
+function Invoke-VFSImport {
     param (
-        [Parameter(Mandatory, Position = 0)][string]$EmulatorId,
-        [Parameter(Mandatory, Position = 1)][string]$DisplayName
+        [Parameter(Mandatory, Position = 0)][hashtable]$Definition,
+        [Parameter(Mandatory, Position = 1)]$Emulator
+    )
+
+    $__logger.Trace("Invoke-VFSImport - emulator=$($Emulator.Name), installDir=$($Emulator.InstallDir)")
+    $platform = Get-Platform $Definition
+
+    $searchPath = & $Definition.GetSearchPath $Emulator
+    $__logger.Trace("Invoke-VFSImport - searchPath=$($searchPath)")
+    if (-not (Test-Path -LiteralPath $searchPath -PathType Container)) {
+        throw "No installed games folder found at $($searchPath). Either nothing has been installed to $($Definition.DisplayName) yet, or it stores games somewhere else (check its settings)."
+    }
+
+    if ($Definition.GetGameDirs) {
+        $gameDirs = @(& $Definition.GetGameDirs $searchPath)
+    }
+    else {
+        $gameDirs = @(Get-ChildItem -LiteralPath $searchPath -Directory | Where-Object { $_.Name -cmatch $Definition.GameDirPattern })
+    }
+    $__logger.Info("$($Definition.DisplayName): found $($gameDirs.Count) game installations")
+
+    $existingGames = Get-ExistingGameIndex
+    $addedCount = 0
+
+    foreach ($gameDir in $gameDirs) {
+        # One unreadable game shouldn't stop the rest from importing.
+        try {
+            $gameInfo = & $Definition.GetGameInfo $gameDir.FullName
+            if ((-not $gameInfo) -or (-not $gameInfo.IsValid)) {
+                $label = $gameDir.FullName
+                if ($gameInfo -and $gameInfo.Name) {
+                    $label = "$($gameInfo.Name) [$($gameDir.FullName)]"
+                }
+                $__logger.Info("Skipped game: $($label) (not a valid game installation)")
+                continue
+            }
+
+            $gameName = Format-GameName $gameInfo.Name
+            if (-not $gameName) {
+                $gameName = $gameInfo.GameId
+            }
+
+            if (Test-IsDuplicateGame $existingGames $gameInfo.GameId) {
+                $__logger.Info("Skipped game: $($gameName) (already in library)")
+                continue
+            }
+
+            $game = New-EmulatedGame -Emulator $Emulator -Platform $platform -GameId $gameInfo.GameId -Name $gameName `
+                -RegionName $gameInfo.RegionName -InstallDirectory $gameDir.FullName `
+                -Arguments (& $Definition.GetArguments $gameInfo)
+
+            $PlayniteApi.Database.Games.Add($game)
+            [void]$existingGames.GameIds.Add($game.GameId)
+            $addedCount++
+            $__logger.Info("Added game: $($gameName)")
+        }
+        catch {
+            $__logger.Warn("Skipped game: $($gameDir.FullName) ($($_.Exception.Message))")
+        }
+    }
+
+    $__logger.Info("$($Definition.DisplayName): added $($addedCount) game(s)")
+    return $addedCount
+}
+
+<#
+Get the first emulator configured in Playnite with the given built-in emulator ID, or $null.
+#>
+function Find-Emulator {
+    param (
+        [Parameter(Mandatory)][string]$EmulatorId
     )
 
     $emulator = $PlayniteApi.Database.Emulators | Where-Object { $_.BuiltInConfigId -eq $EmulatorId } | Select-Object -First 1
-    if (-not $emulator) {
-        throw "Unable to locate $DisplayName. Add it to Playnite's emulator configuration first."
-    }
-
-    $__logger.Trace("Get-Emulator - emulator=$($emulator.Name), installDir=$($emulator.InstallDir)")
+    $__logger.Trace("Find-Emulator - id=$($EmulatorId), found=$($emulator.Name), installDir=$($emulator.InstallDir)")
     return $emulator
 }
 
@@ -283,99 +330,28 @@ function Get-RegexGroupValue {
 }
 
 <#
-Parse a PS3 / PS Vita PARAM.SFO file into a hashtable of key -> value.
-Format: https://www.psdevwiki.com/ps3/PARAM.SFO
+Return the value of Key in [Section] of an INI file, or $null.
 #>
-function ConvertFrom-ParamSfo {
+function Get-IniValue {
     param (
-        [Parameter(Mandatory)][byte[]]$Data
+        [Parameter(Mandatory, Position = 0)][string]$Path,
+        [Parameter(Mandatory, Position = 1)][string]$Section,
+        [Parameter(Mandatory, Position = 2)][string]$Key
     )
 
-    # Magic "\0PSF"
-    if (($Data.Length -lt 0x14) -or ([BitConverter]::ToUInt32($Data, 0) -ne 0x46535000)) {
-        $__logger.Warn("Not a PARAM.SFO file")
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
         return $null
     }
 
-    [int]$keyTableStart = [BitConverter]::ToUInt32($Data, 0x08)
-    [int]$dataTableStart = [BitConverter]::ToUInt32($Data, 0x0C)
-    [int]$entryCount = [BitConverter]::ToUInt32($Data, 0x10)
-
-    $params = @{}
-    for ($i = 0; $i -lt $entryCount; $i++) {
-        [int]$entry = 0x14 + (16 * $i)
-        [int]$keyStart = $keyTableStart + [BitConverter]::ToUInt16($Data, $entry)
-        [int]$dataFormat = [BitConverter]::ToUInt16($Data, $entry + 0x02)
-        [int]$dataLength = [BitConverter]::ToUInt32($Data, $entry + 0x04)
-        [int]$dataStart = $dataTableStart + [BitConverter]::ToUInt32($Data, $entry + 0x0C)
-
-        [int]$keyEnd = [Array]::IndexOf($Data, [byte]0, $keyStart)
-        $key = [Text.Encoding]::UTF8.GetString($Data, $keyStart, $keyEnd - $keyStart)
-
-        if (($dataFormat -eq 0x0004) -or ($dataFormat -eq 0x0204)) {
-            # UTF-8 (special mode) / UTF-8, null terminated
-            $value = [Text.Encoding]::UTF8.GetString($Data, $dataStart, $dataLength).Trim("`0")
+    $inSection = $false
+    foreach ($line in [IO.File]::ReadAllLines($Path)) {
+        $trimmed = $line.Trim()
+        if ($trimmed -match '^\[(?<name>[^\]]+)\]$') {
+            $inSection = ($Matches['name'] -eq $Section)
         }
-        elseif ($dataFormat -eq 0x0404) {
-            $value = [BitConverter]::ToInt32($Data, $dataStart)
+        elseif ($inSection -and ($trimmed -match "^$([regex]::Escape($Key))\s*=\s*(?<value>.*)$")) {
+            return $Matches['value'].Trim()
         }
-        else {
-            $__logger.Warn("Unsupported PARAM.SFO data format $($dataFormat) for key $($key)")
-            $value = $null
-        }
-
-        $params[$key] = $value
-    }
-
-    $__logger.Trace("ConvertFrom-ParamSfo - TITLE_ID=$($params.TITLE_ID), TITLE=$($params.TITLE), CATEGORY=$($params.CATEGORY)")
-    return $params
-}
-
-<#
-Parse a Wii U title's meta/meta.xml into a hashtable with TitleId, Title, Region and ProductCode.
-#>
-function ConvertFrom-CemuMetaXml {
-    param (
-        [Parameter(Mandatory)][string]$Path
-    )
-
-    $xml = New-Object System.Xml.XmlDocument
-    $xml.Load($Path)
-    $root = $xml.DocumentElement
-
-    # Prefer the English long name, then the English short name, then any other non-empty long name.
-    $nameNodes = @($root.SelectSingleNode('longname_en'), $root.SelectSingleNode('shortname_en')) +
-        @($root.SelectNodes("*[starts-with(local-name(), 'longname_')]"))
-    $title = $nameNodes | Where-Object { $_ -and (-not [string]::IsNullOrWhiteSpace($_.InnerText)) } |
-        Select-Object -First 1 | ForEach-Object { $_.InnerText }
-
-    $titleId = Get-XmlChildText $root 'title_id'
-    $regionText = Get-XmlChildText $root 'region'
-    $region = $null
-    if ($regionText -match '^[0-9A-Fa-f]{1,8}$') {
-        $region = [Convert]::ToUInt32($regionText, 16)
-    }
-
-    $meta = @{
-        TitleId     = $(if ($titleId) { $titleId.ToUpperInvariant() } else { $null })
-        Title       = $title
-        Region      = $region
-        ProductCode = (Get-XmlChildText $root 'product_code')
-    }
-
-    $__logger.Trace("ConvertFrom-CemuMetaXml - TitleId=$($meta.TitleId), Title=$($meta.Title), Region=$($meta.Region)")
-    return $meta
-}
-
-function Get-XmlChildText {
-    param (
-        [Parameter(Mandatory, Position = 0)][System.Xml.XmlNode]$Node,
-        [Parameter(Mandatory, Position = 1)][string]$Name
-    )
-
-    $child = $Node.SelectSingleNode($Name)
-    if ($child) {
-        return $child.InnerText.Trim()
     }
     return $null
 }

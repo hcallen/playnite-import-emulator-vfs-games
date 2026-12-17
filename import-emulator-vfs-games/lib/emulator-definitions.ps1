@@ -6,11 +6,71 @@ One entry per supported emulator. The key is the emulator's Playnite built-in ID
   PlatformSpecId  Playnite built-in platform ID
   GameDirPattern  Case-sensitive regex a folder name in the search path must match to be considered
   GetSearchPath   { param($Emulator) } -> folder that contains one sub-folder per installed game
-  GetGameInfo     { param($GameDir) } -> @{ GameId; Name; RegionName; IsValid }, or $null if unreadable
-  GetArguments    { param($GameId) } -> emulator command-line arguments that launch the game
+  GetGameDirs     Optional { param($SearchPath) } -> game folders, when they aren't direct sub-folders
+                  matching GameDirPattern
+  GetGameInfo     { param($GameDir) } -> @{ GameId; Name; RegionName; IsValid; LaunchPath (optional) },
+                  or $null if unreadable
+  GetArguments    { param($GameInfo) } -> emulator command-line arguments that launch the game
 
-To add an emulator: add an entry here and an Import-<DisplayName>VFSGames function to the .psm1.
+To add an emulator: add an entry here and an Import-<DisplayName>VFSGames function (DisplayName without
+spaces or punctuation) to the .psm1.
 #>
+
+<#
+Xenia and Xenia Edge (a Xenia Canary fork) share their storage layout, so both definitions come from here.
+Installed Xbox Live Arcade packages live in <content root>/<profile XUID>/<title ID>/000D0000/<package>
+(Xenia's ContentManager::ResolvePackageRoot).
+#>
+function New-XeniaDefinition {
+    param (
+        [Parameter(Mandatory)][string]$DisplayName
+    )
+
+    return @{
+        DisplayName    = $DisplayName
+        PlatformName   = 'Microsoft Xbox 360'
+        PlatformSpecId = 'xbox360'
+        GameDirPattern = '^[0-9A-Fa-f]{8}$'
+
+        GetSearchPath  = {
+            param($Emulator)
+            Get-XeniaContentRoot $Emulator
+        }
+
+        # Game folders are two levels down: one folder per profile (or 0000000000000000 for content
+        # shared by all profiles), then one per title.
+        GetGameDirs    = {
+            param($SearchPath)
+            Get-ChildItem -LiteralPath $SearchPath -Directory | Where-Object { $_.Name -match '^[0-9A-Fa-f]{16}$' } |
+                ForEach-Object { Get-ChildItem -LiteralPath $_.FullName -Directory } |
+                Where-Object { ($_.Name -match '^[0-9A-Fa-f]{8}$') -and (Test-Path -LiteralPath ([IO.Path]::Combine($_.FullName, '000D0000')) -PathType Container) }
+        }
+
+        GetGameInfo    = {
+            param($GameDir)
+
+            $package = Get-ChildItem -LiteralPath ([IO.Path]::Combine($GameDir, '000D0000')) -File |
+                ForEach-Object { ConvertFrom-XContentHeader $_.FullName } |
+                Where-Object { $_ -and ($_.ContentType -eq 0x000D0000) } | Select-Object -First 1
+            if (-not $package) {
+                return $null
+            }
+
+            @{
+                GameId     = $package.TitleId
+                Name       = $(if ($package.DisplayName) { $package.DisplayName } else { $package.TitleName })
+                RegionName = $null
+                IsValid    = $true
+                LaunchPath = $package.Path
+            }
+        }
+
+        GetArguments   = {
+            param($GameInfo)
+            "`"$($GameInfo.LaunchPath)`""
+        }
+    }
+}
 
 $script:EmulatorDefinitions = [ordered]@{
 
@@ -66,8 +126,8 @@ $script:EmulatorDefinitions = [ordered]@{
         }
 
         GetArguments   = {
-            param($GameId)
-            "--no-gui `"%RPCS3_GAMEID%:$($GameId)`""
+            param($GameInfo)
+            "--no-gui `"%RPCS3_GAMEID%:$($GameInfo.GameId)`""
         }
     }
 
@@ -111,8 +171,8 @@ $script:EmulatorDefinitions = [ordered]@{
         }
 
         GetArguments   = {
-            param($GameId)
-            "-r $($GameId)"
+            param($GameInfo)
+            "-r $($GameInfo.GameId)"
         }
     }
 
@@ -178,11 +238,75 @@ $script:EmulatorDefinitions = [ordered]@{
         }
 
         GetArguments   = {
-            param($GameId)
+            param($GameInfo)
             # --title-id requires Cemu 2.0-44 or newer; -f matches Playnite's default Cemu profile (fullscreen).
-            "-f --title-id $($GameId)"
+            "-f --title-id $($GameInfo.GameId)"
         }
     }
+
+    dolphin    = @{
+        DisplayName    = 'Dolphin'
+        PlatformName   = 'Nintendo Wii'
+        PlatformSpecId = 'nintendo_wii'
+        # Channels, WiiWare and Virtual Console titles installed to the NAND live in title/00010001/<title ID low>.
+        GameDirPattern = '^[0-9A-Fa-f]{8}$'
+
+        GetSearchPath  = {
+            param($Emulator)
+
+            $userPath = Get-DolphinUserPath $Emulator
+            $nandRoot = Get-IniValue ([IO.Path]::Combine($userPath, 'Config', 'Dolphin.ini')) 'General' 'NANDRootPath'
+            if ([string]::IsNullOrWhiteSpace($nandRoot)) {
+                $nandRoot = [IO.Path]::Combine($userPath, 'Wii')
+            }
+            elseif (-not [IO.Path]::IsPathRooted($nandRoot)) {
+                $nandRoot = [IO.Path]::GetFullPath([IO.Path]::Combine($Emulator.InstallDir, $nandRoot))
+            }
+
+            [IO.Path]::Combine($nandRoot, 'title', '00010001')
+        }
+
+        GetGameInfo    = {
+            param($GameDir)
+
+            $tmdPath = [IO.Path]::Combine($GameDir, 'content', 'title.tmd')
+            if (-not (Test-Path -LiteralPath $tmdPath -PathType Leaf)) {
+                return $null
+            }
+            $tmd = ConvertFrom-WiiTmd ([IO.File]::ReadAllBytes($tmdPath))
+            if (-not $tmd) {
+                return $null
+            }
+
+            # The banner (and the channel's name) is in the content with index 0, stored as <content ID>.app.
+            $bannerContent = $tmd.Contents | Where-Object { $_.Index -eq 0 } | Select-Object -First 1
+            $bannerPath = $null
+            if ($bannerContent) {
+                $bannerPath = [IO.Path]::Combine($GameDir, 'content', ('{0:x8}.app' -f $bannerContent.Id))
+            }
+            $hasBanner = $bannerPath -and (Test-Path -LiteralPath $bannerPath -PathType Leaf)
+
+            @{
+                GameId     = $tmd.TitleId
+                Name       = $(if ($hasBanner) { Get-WiiBannerName $bannerPath } else { $null })
+                RegionName = Get-WiiRegionName $tmd.Region
+                IsValid    = ($tmd.TitleId -like '00010001*') -and $hasBanner
+            }
+        }
+
+        GetArguments   = {
+            param($GameInfo)
+            # --batch matches Playnite's default Dolphin profile (no Dolphin window around the game).
+            "--batch --nand_title=$($GameInfo.GameId)"
+        }
+    }
+
+    xenia      = (New-XeniaDefinition 'Xenia')
+    xenia_edge = (New-XeniaDefinition 'Xenia Edge')
+}
+
+foreach ($emulatorId in @($script:EmulatorDefinitions.Keys)) {
+    $script:EmulatorDefinitions[$emulatorId].EmulatorId = $emulatorId
 }
 
 <#
@@ -268,4 +392,122 @@ function Get-CemuUserDataPath {
 
     $__logger.Trace("Get-CemuUserDataPath - userDataPath=$($userDataPath)")
     return $userDataPath
+}
+
+<#
+Wii TMD region codes (Dolphin's DiscIO::Region): 0 NTSC-J, 1 NTSC-U, 2 PAL, 3 region free, 4 NTSC-K.
+#>
+function Get-WiiRegionName {
+    param ($Region)
+
+    switch ($Region) {
+        0 { 'Japan' }
+        1 { 'USA' }
+        2 { 'Europe' }
+        3 { 'World' }
+        4 { 'Korea' }
+        default { $null }
+    }
+}
+
+<#
+Get Dolphin's user directory. Mirrors Dolphin's own lookup on Windows (UICommon::SetUserDirectory):
+  1. portable.txt next to Dolphin.exe, or HKCU\Software\Dolphin Emulator\LocalUserConfig = 1 -> <Dolphin dir>\User
+  2. HKCU\Software\Dolphin Emulator\UserConfigPath                                        -> that path
+  3. Documents\Dolphin Emulator, if it exists (the default before Dolphin PR #10708)
+  4. %APPDATA%\Dolphin Emulator
+#>
+function Get-DolphinUserPath {
+    param (
+        [Parameter(Mandatory)]$Emulator
+    )
+
+    $registryKey = 'HKCU:\Software\Dolphin Emulator'
+    $registry = $null
+    if (Test-Path -LiteralPath $registryKey) {
+        $registry = Get-ItemProperty -LiteralPath $registryKey -ErrorAction SilentlyContinue
+    }
+
+    $documentsPath = [IO.Path]::Combine([Environment]::GetFolderPath('MyDocuments'), 'Dolphin Emulator')
+
+    if ((Test-Path -LiteralPath ([IO.Path]::Combine($Emulator.InstallDir, 'portable.txt')) -PathType Leaf) -or
+        ($registry -and $registry.LocalUserConfig)) {
+        $userPath = [IO.Path]::Combine($Emulator.InstallDir, 'User')
+    }
+    elseif ($registry -and $registry.UserConfigPath) {
+        $userPath = $registry.UserConfigPath
+    }
+    elseif (Test-Path -LiteralPath $documentsPath -PathType Container) {
+        $userPath = $documentsPath
+    }
+    else {
+        $userPath = [IO.Path]::Combine([Environment]::GetFolderPath('ApplicationData'), 'Dolphin Emulator')
+    }
+
+    $__logger.Trace("Get-DolphinUserPath - userPath=$($userPath)")
+    return $userPath
+}
+
+<#
+Get Xenia's content root (Xenia's xenia_main.cc):
+  - Storage root: the Xenia folder if it's portable (portable.txt, a config file or a content folder there;
+    Xenia Canary is portable by default on Windows), otherwise Documents\Xenia.
+    A storage_root set in the config file overrides it.
+  - Content root: content_root from the config file (relative paths are under the storage root),
+    otherwise <storage root>\content.
+#>
+function Get-XeniaContentRoot {
+    param (
+        [Parameter(Mandatory)]$Emulator
+    )
+
+    $installDir = $Emulator.InstallDir
+    $isPortable = (Test-Path -LiteralPath ([IO.Path]::Combine($installDir, 'portable.txt')) -PathType Leaf) -or
+        (Test-Path -LiteralPath ([IO.Path]::Combine($installDir, 'content')) -PathType Container) -or
+        (@(Get-ChildItem -LiteralPath $installDir -Filter '*.config.toml' -File -ErrorAction SilentlyContinue).Count -gt 0)
+
+    if ($isPortable) {
+        $storageRoot = $installDir
+    }
+    else {
+        $storageRoot = [IO.Path]::Combine([Environment]::GetFolderPath('MyDocuments'), 'Xenia')
+    }
+
+    $configFile = Get-ChildItem -LiteralPath $storageRoot -Filter '*.config.toml' -File -ErrorAction SilentlyContinue | Select-Object -First 1
+    $contentRoot = $null
+    if ($configFile) {
+        $config = Read-TextFile $configFile.FullName
+        $configStorageRoot = Get-TomlStringValue $config 'storage_root'
+        if ($configStorageRoot) {
+            $storageRoot = [IO.Path]::GetFullPath([IO.Path]::Combine($installDir, $configStorageRoot))
+        }
+        $contentRoot = Get-TomlStringValue $config 'content_root'
+    }
+
+    if (-not $contentRoot) {
+        $contentRoot = [IO.Path]::Combine($storageRoot, 'content')
+    }
+    elseif (-not [IO.Path]::IsPathRooted($contentRoot)) {
+        $contentRoot = [IO.Path]::Combine($storageRoot, $contentRoot)
+    }
+
+    $contentRoot = [IO.Path]::GetFullPath($contentRoot)
+    $__logger.Trace("Get-XeniaContentRoot - storageRoot=$($storageRoot), contentRoot=$($contentRoot)")
+    return $contentRoot
+}
+
+<#
+Read a basic-string value (key = "value") from TOML text, or $null if it's missing or empty.
+#>
+function Get-TomlStringValue {
+    param (
+        [Parameter(Mandatory, Position = 0)][AllowEmptyString()][string]$Text,
+        [Parameter(Mandatory, Position = 1)][string]$Key
+    )
+
+    $value = Get-RegexGroupValue $Text "(?m)^\s*$([regex]::Escape($Key))\s*=\s*`"(?<v>(?:[^`"\\]|\\.)*)`""
+    if ($value) {
+        return [regex]::Unescape($value)
+    }
+    return $null
 }
